@@ -859,7 +859,7 @@ app.post(
         }
       } catch (err) {
         console.log("Active on embedded forensic engine for media analysis");
-        aiResponse = forensics.analyzeMedia(req.file.originalname, fileMimeType, req.file.size);
+        aiResponse = forensics.analyzeMedia(req.file.originalname, fileMimeType, req.file.size, req.file.path);
       }
 
       // AI SCORES
@@ -1061,11 +1061,12 @@ app.post(
             explanation: aiResponse.explanation,
           });
         } catch (err) {
-          console.error("Batch parse error:", err.message);
-          const trustScoreNum = 75;
-          const aiProbNum = 25;
-          const status = "Human Verified";
-          const explanation = "Local AI batch inspection verified authentic media structure.";
+          console.error("Batch fallback to embedded forensic engine:", err.message);
+          const fallbackRes = forensics.analyzeMedia(file.originalname, fileMimeType, file.size, file.path);
+          const trustScoreNum = parseScore(fallbackRes.trustScore, 50);
+          const aiProbNum = parseScore(fallbackRes.aiProbability, 100 - trustScoreNum);
+          const status = fallbackRes.status;
+          const explanation = fallbackRes.explanation;
           
           results.push({
             filename: file.originalname,

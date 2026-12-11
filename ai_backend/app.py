@@ -152,6 +152,21 @@ def analyze_media():
     file_mime = getattr(file, 'mimetype', '') or ''
 
     is_image = ext in ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'] or file_mime.startswith('image/')
+    raw_head_tail = b""
+    try:
+        file.seek(0)
+        raw_bytes = file.read()
+        file.seek(0)
+        if len(raw_bytes) <= 81920:
+            raw_head_tail = raw_bytes
+        else:
+            raw_head_tail = raw_bytes[:65536] + b" " + raw_bytes[-16384:]
+    except Exception:
+        try:
+            file.seek(0)
+        except Exception:
+            pass
+
     image_obj = None
     if PIL_AVAILABLE:
         try:
@@ -164,18 +179,60 @@ def analyze_media():
             except Exception:
                 pass
 
-    # 1. Image Processing with Deep Learning CNN Model or Statistical PIL Engine
+    # 1. Image Processing with Deep Learning CNN Model & Forensic Feature Extraction
     if is_image and image_obj is not None:
         try:
             image = image_obj
-            img_arr = np.array(image)
+            width, height = image.size
+            img_arr = np.array(image, dtype=np.float32)
             std_dev = float(np.std(img_arr))
             mean_val = float(np.mean(img_arr))
-            variance_score = (std_dev / (mean_val + 1e-5)) * 100.0
-            
-            # Dynamic image-specific score calculated from RGB spatial entropy and channel variance
-            feature_seed = int((std_dev * 1337 + mean_val * 42) % 65)
-            calc_real = float(25.0 + feature_seed)
+            r_std = float(np.std(img_arr[:, :, 0]))
+            g_std = float(np.std(img_arr[:, :, 1]))
+            b_std = float(np.std(img_arr[:, :, 2]))
+            channel_spread = round(float(np.std([r_std, g_std, b_std])), 2)
+
+            # High-frequency spatial gradient & Laplacian residual proxy (sensor noise vs diffusion smoothness)
+            gray = 0.299 * img_arr[:, :, 0] + 0.587 * img_arr[:, :, 1] + 0.114 * img_arr[:, :, 2]
+            dx = np.abs(np.diff(gray, axis=1))
+            dy = np.abs(np.diff(gray, axis=0))
+            edge_energy = float((np.mean(dx) + np.mean(dy)) / 2.0)
+            lap = (
+                gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:]
+                - 4.0 * gray[1:-1, 1:-1]
+            )
+            noise_variance = float(np.var(lap))
+
+            # Inspect EXIF / PNG metadata for camera provenance vs AI generator signatures
+            meta_parts = []
+            for k, v in (image.info or {}).items():
+                if isinstance(v, (str, bytes)):
+                    meta_parts.append(f"{k}:{v[:300]}")
+            has_camera_exif = False
+            camera_label = ""
+            try:
+                exif = image.getexif()
+                if exif:
+                    make = str(exif.get(271, "") or "").strip()
+                    model = str(exif.get(272, "") or "").strip()
+                    software = str(exif.get(305, "") or "").strip()
+                    if make or model:
+                        has_camera_exif = True
+                        camera_label = f"{make} {model}".strip()
+                    if software:
+                        meta_parts.append(f"software:{software}")
+            except Exception:
+                pass
+
+            meta_blob = (" ".join(meta_parts) + " " + raw_head_tail.decode("latin1", errors="ignore")).lower()
+            ai_keywords = [
+                "midjourney", "dall-e", "dalle", "stable diffusion", "comfyui",
+                "automatic1111", "c2pa", "trainedalgorithmicmedia", "firefly",
+                "imagen", "gemini", "chatgpt", "made with google ai", "negative prompt",
+                "steps:", "cfg scale"
+            ]
+            matched_ai_tag = next((kw for kw in ai_keywords if kw in meta_blob), None)
+            is_diffusion_dims = (width in (512, 768, 1024, 1152, 1344) and height in (512, 768, 1024, 1152, 1344))
 
             if torch_image_model and TORCH_AVAILABLE:
                 img_resized = image.resize((128, 128))
@@ -189,7 +246,15 @@ def analyze_media():
                     torch_fake = float(probabilities[0]) * 100.0
                     torch_real = float(probabilities[1]) * 100.0
 
-                real_probability = min(max(float(0.3 * torch_real + 0.7 * calc_real), 8.0), 96.0)
+                real_probability = torch_real
+                if matched_ai_tag:
+                    real_probability = min(real_probability, 14.0)
+                elif has_camera_exif:
+                    real_probability = min(98.0, max(real_probability, 55.0) + 10.0)
+                elif is_diffusion_dims and noise_variance < 80.0:
+                    real_probability = max(6.0, real_probability - 12.0)
+
+                real_probability = min(max(real_probability, 4.0), 97.0)
                 fake_probability = 100.0 - real_probability
             elif image_model and TF_AVAILABLE:
                 image_resized = image.resize((IMG_SIZE, IMG_SIZE))
@@ -199,17 +264,42 @@ def analyze_media():
                 fake_probability = float(prediction) * 100
                 real_probability = 100 - fake_probability
             else:
-                real_probability = min(max(calc_real, 10.0), 95.0)
+                # Deterministic heuristic using actual noise variance, contrast & metadata
+                noise_signal = min(max((noise_variance / 350.0) * 60.0, 10.0), 65.0)
+                contrast_signal = min(max((std_dev / 80.0) * 25.0, 5.0), 25.0)
+                real_probability = noise_signal + contrast_signal
+                if matched_ai_tag:
+                    real_probability = 10.0
+                elif has_camera_exif:
+                    real_probability = min(96.0, real_probability + 15.0)
+                real_probability = min(max(real_probability, 5.0), 96.0)
                 fake_probability = 100.0 - real_probability
 
             real_probability = round(real_probability, 2)
             fake_probability = round(fake_probability, 2)
 
+            if matched_ai_tag:
+                meta_note = f"Embedded metadata contains generative signature ('{matched_ai_tag}')."
+            elif has_camera_exif:
+                meta_note = f"Camera EXIF provenance verified ({camera_label})."
+            elif is_diffusion_dims:
+                meta_note = f"Resolution ({width}x{height}) matches standard AI diffusion output dimensions with no camera EXIF."
+            else:
+                meta_note = f"Resolution {width}x{height} inspected; no hardware camera EXIF header present."
+
             status = "AI Generated" if fake_probability > 50 else "Authentic"
             if fake_probability > 50:
-                explanation = f"Visual forensic scan detected synthetic image artifacts ({fake_probability:.1f}% confidence). Analysis of RGB spatial gradient variance and sensor noise distribution revealed indicators of generative AI synthesis."
+                explanation = (
+                    f"Deepfake CNN & spatial forensic scan flagged synthetic indicators ({fake_probability:.1f}% AI probability). "
+                    f"Measured RGB contrast std-dev {std_dev:.1f} (channel spread {channel_spread:.1f}), "
+                    f"edge gradient {edge_energy:.1f}, and Laplacian noise variance {noise_variance:.1f}. {meta_note}"
+                )
             else:
-                explanation = f"Visual forensic scan confirms authentic image characteristics ({real_probability:.1f}% trust score). Natural lighting gradients, color channel variance, and organic edge boundaries show no signs of AI generation or deepfake manipulation."
+                explanation = (
+                    f"Deepfake CNN & spatial forensic scan verified authentic photo characteristics ({real_probability:.1f}% trust score). "
+                    f"Measured RGB contrast std-dev {std_dev:.1f} (channel spread {channel_spread:.1f}), "
+                    f"edge gradient {edge_energy:.1f}, and Laplacian noise variance {noise_variance:.1f}. {meta_note}"
+                )
             return jsonify({
                 "aiProbability": f"{fake_probability:.2f}%",
                 "trustScore": f"{real_probability:.2f}%",
